@@ -1,5 +1,6 @@
 import pytest
 
+from src.agents.runtime import REWRITE_MAX_TOKENS, Runtime
 from src.config import Settings
 
 
@@ -23,3 +24,23 @@ def test_provider_defaults(monkeypatch, tmp_path, provider, chat, embedding, ali
     else:
         assert cfg.client_options == {}
         assert cfg.dense_name == f"dense-{embedding}"
+
+
+@pytest.mark.parametrize(
+    "provider,expected",
+    [
+        ("ollama", {"extra_body": {"max_tokens": 128}}),
+        ("openai", {"max_completion_tokens": 128}),
+    ],
+)
+def test_rewrite_token_cap_reaches_the_request(monkeypatch, tmp_path, provider, expected):
+    # Ollama ignores max_completion_tokens, so the cap must travel as raw max_tokens there.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODEL_PROVIDER", provider)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    cfg = Settings.load()
+    model = Runtime.chat_model(cfg, 0, max_tokens=REWRITE_MAX_TOKENS)
+    payload = model._get_request_payload([("human", "q")])
+    fields = ("extra_body", "max_tokens", "max_completion_tokens")
+    sent = {k: payload[k] for k in fields if k in payload}
+    assert sent == expected

@@ -8,6 +8,10 @@ from src.models import Query
 from src.observability.tracing import QueryTrace, flush_traces, tracing_enabled
 from src.retrieval.hybrid import HybridIndex
 
+# A rewrite is one short search query. Without a cap a small model can loop on synonyms
+# inside the JSON string until the request times out.
+REWRITE_MAX_TOKENS = 128
+
 
 class Runtime:
     def __init__(self, settings: Settings):
@@ -18,25 +22,40 @@ class Runtime:
         self.model = self.chat_model(settings, 0)
         self.graph = self.build(settings, self.model, settings.max_rewrites)
 
-    def build(self, cfg: Settings, chat: ChatOpenAI, budget: int):
+    def build(self, cfg: Settings, chat: ChatOpenAI, budget: int, temperature: float = 0):
         grader = self.chat_model(cfg, 0, cfg.grader_model) if cfg.grader_model else None
         return build_graph(
             self.index.search,
             chat,
             budget,
             grader_model=grader,
+            rewriter_model=self.chat_model(cfg, temperature, max_tokens=REWRITE_MAX_TOKENS),
             grade_rule=cfg.grade_rule,
             grader_prompt=cfg.grader_prompt,
         )
 
     @staticmethod
-    def chat_model(settings: Settings, temperature: float, name: str | None = None) -> ChatOpenAI:
+    def chat_model(
+        settings: Settings,
+        temperature: float,
+        name: str | None = None,
+        *,
+        max_tokens: int | None = None,
+    ) -> ChatOpenAI:
+        ollama = settings.model_provider == "ollama"
+        cap = {}
+        if max_tokens is not None:
+            # ChatOpenAI sends max_tokens as max_completion_tokens, which Ollama ignores.
+            cap = (
+                {"extra_body": {"max_tokens": max_tokens}} if ollama else {"max_tokens": max_tokens}
+            )
         return ChatOpenAI(
             model=name or settings.chat_model,
             temperature=temperature,
-            reasoning_effort="none" if settings.model_provider == "ollama" else None,
-            timeout=180 if settings.model_provider == "ollama" else 30,
+            reasoning_effort="none" if ollama else None,
+            timeout=180 if ollama else 30,
             max_retries=2,
+            **cap,
             **settings.client_options,
         )
 
@@ -62,7 +81,7 @@ class Runtime:
                 overrides.update(chat_input_usd_per_million=None, chat_output_usd_per_million=None)
             cfg = cfg.model_copy(update=overrides)
             chat = self.chat_model(cfg, temperature) if change_chat else self.model
-            graph = self.build(cfg, chat, budget)
+            graph = self.build(cfg, chat, budget, temperature)
         trace = QueryTrace(cfg, name, prompt_version=PROMPT_VERSION, temperature=temperature)
         with trace.observe(request.question) as config:
             if steps is None:

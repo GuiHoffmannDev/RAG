@@ -10,6 +10,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from openai import LengthFinishReasonError
 from pydantic import BaseModel, StrictBool, StrictInt, TypeAdapter
 
 from src.models import Answer, Citation, Query, ScoredPassage
@@ -141,12 +142,13 @@ def build_graph(
     *,
     baseline: bool = False,
     grader_model: BaseChatModel | None = None,
+    rewriter_model: BaseChatModel | None = None,
     grade_rule: Literal["majority", "any"] = "majority",
     grader_prompt: Literal["v1", "fewshot"] = "v1",
 ) -> CompiledStateGraph:
     grader = (grader_model or model).with_structured_output(Grade)
     grader_task = GRADER_TASK + (GRADER_FEWSHOT if grader_prompt == "fewshot" else "")
-    rewriter = model.with_structured_output(Rewrite)
+    rewriter = (rewriter_model or model).with_structured_output(Rewrite)
     generator = model.with_structured_output(Draft)
 
     def retrieve(state: State) -> State:
@@ -193,16 +195,22 @@ def build_graph(
         return route
 
     def rewrite_query(state: State) -> State:
-        revised = rewriter.invoke(
-            messages(
-                "Write one concise retrieval query for the original question. The last search "
-                "returned too little relevant evidence. Try synonyms and concrete search terms "
-                "while preserving identifiers, constraints and all parts of the question. "
-                "Do not answer the question or invent details.",
-                question=state["question"],
-                last_query=state["query"],
+        try:
+            revised = rewriter.invoke(
+                messages(
+                    "Write one concise retrieval query for the original question. The last "
+                    "search returned too little relevant evidence. Try synonyms and concrete "
+                    "search terms while preserving identifiers, constraints and all parts of the "
+                    "question. Do not answer the question or invent details.",
+                    question=state["question"],
+                    last_query=state["query"],
+                )
             )
-        )
+        except LengthFinishReasonError:
+            # A rewrite cut off by its token cap is truncated JSON; spend the attempt on the
+            # last query so the loop stays bounded and ends in an answer or an abstention.
+            log.warning("Query rewrite hit its token cap; keeping the last query")
+            return {"rewrites": state["rewrites"] + 1}
         return {
             "query": Query(question=Rewrite.model_validate(revised).query).question,
             "rewrites": state["rewrites"] + 1,

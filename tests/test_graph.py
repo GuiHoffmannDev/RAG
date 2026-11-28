@@ -1,6 +1,9 @@
 from unittest.mock import Mock
 
 import pytest
+from langchain_core.runnables import RunnableLambda
+from langchain_openai import ChatOpenAI
+from openai import LengthFinishReasonError
 
 from src.agents.graph import Claim, Draft, build_graph, render
 from tests.conftest import PASSAGE, FakeChat
@@ -109,3 +112,18 @@ def test_separate_grader_model_grades_while_main_model_rewrites_and_generates():
         {"question": "What is ARC-17?", "query": "What is ARC-17?", "rewrites": 0}
     )
     assert len(grader.prompts) == 2 and not state["result"].abstained
+
+
+def test_rewrite_cut_off_by_token_cap_keeps_last_query_and_abstains():
+    # The capped rewriter fails with truncated JSON; the loop must stay bounded, not raise.
+    rewriter = Mock(spec=ChatOpenAI)
+    cut_off = LengthFinishReasonError(completion=Mock(usage=None))
+    rewriter.with_structured_output.return_value = RunnableLambda(Mock(side_effect=cut_off))
+    chat = FakeChat([[(1, False)], [(1, False)], [(1, False)]])
+    search = Mock(return_value=[PASSAGE])
+    state = build_graph(search, chat.model, 2, rewriter_model=rewriter).invoke(
+        {"question": "What is ARC-17?", "query": "What is ARC-17?", "rewrites": 0}
+    )
+    queries = [c.args[0] for c in search.call_args_list]
+    assert queries == ["What is ARC-17?"] * 3
+    assert state["result"].abstained and state["result"].rewrites == 2
